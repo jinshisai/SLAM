@@ -7,6 +7,7 @@ The main class ChannelFit can be imported to do each steps separately.
 from typing import Any
 
 import numpy as np
+from numba import njit
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
 from astropy.io import fits
@@ -25,6 +26,55 @@ GG = constants.G.si.value
 M_sun = constants.M_sun.si.value
 au = units.au.to('m')
 vunit = np.sqrt(GG * M_sun / au) * 1e-3
+
+
+@njit(cache=True, error_model='numpy')
+def _accumulate_surface(cube, velocities, surface_x, grid_y, channels,
+                        profile, dv, profile_spacing, sqrt_mass,
+                        rc, intensity_power, envelope_intensity, velocity_offset,
+                        nq1, nq3):
+    """Accumulate one surface without channel-sized temporary arrays.
+
+    Keep IEEE arithmetic (no fastmath) and the NumPy implementation's
+    truncation, clipping, operation order, and nan_to_num behavior for
+    finite profile indices below 2**63. Nonfinite indices and indices
+    at or above 2**63 contribute no emission.
+
+    Coarser-layer centers are left untouched: get_Iunif replaces them with
+    averaged finer-layer emission after all surfaces have been accumulated.
+    """
+    last = len(profile) - 1
+    largest = np.finfo(np.float64).max
+    for layer in range(surface_x.shape[0]):
+        for y in range(surface_x.shape[1]):
+            for x in range(surface_x.shape[2]):
+                if (layer < surface_x.shape[0] - 1
+                        and nq1 <= y < nq3 and nq1 <= x < nq3):
+                    continue
+                radius = np.hypot(surface_x[layer, y, x], grid_y[layer, y, x])
+                velocity = velocities[layer, y, x] * sqrt_mass
+                radial_weight = radius ** (-intensity_power) if intensity_power != 0 else 1.0
+                for channel in range(len(channels)):
+                    index = ((channels[channel] - velocity - velocity_offset)
+                             / dv / profile_spacing + last // 2 + 0.5)
+                    if not np.isfinite(index) or index >= 9223372036854775808.0:
+                        continue
+                    # Preserve truncation and endpoint clipping otherwise.
+                    if index < 0:
+                        i = 0
+                    else:
+                        i = min(int(index), last)
+                    value = profile[i]
+                    if not radius < rc:
+                        value = value * envelope_intensity
+                    value = value / (envelope_intensity + 1)
+                    if intensity_power != 0:
+                        value = value * radial_weight
+                    if np.isnan(value):
+                        value = 0.0
+                    elif np.isinf(value):
+                        value = largest if value > 0 else -largest
+                    cube[channel, layer, y, x] += value
 
 
 def avefour(a: np.ndarray) -> np.ndarray:
@@ -1224,19 +1274,15 @@ class ChannelFit(ReadFits):
             numpy.ndarray: Cube with shape (len(self.v_valid), len(self.yneed),
             len(self.xneed)), combining surfaces and averaging finer grid layers.
         """
-        Iunif = 0
+        Iunif = np.zeros((len(self.v_valid), *self.Ynest.shape), dtype=np.float64)
         for vlos_in, x_in in zip(self.vlos, self.xdisk):
             if vlos_in is None:
                 continue
-            vlos = vlos_in * np.sqrt(Mstar)
-            v = np.subtract.outer(self.v_valid, vlos) - offvsys  # v, layer, y, x
-            iv = v / self.dv / self.prof_d + self.prof_n // 2 + 0.5  # 0.5 is for rounding
-            p = self.prof[iv.astype('int').clip(0, self.prof_n)]
-            r = np.hypot(x_in, self.Ynest)
-            p = np.where(r < Rc, p, p * Ienv) / (Ienv + 1)
-            if pI != 0:
-                p = p * r**(-pI)
-            Iunif = Iunif + np.nan_to_num(p)
+            _accumulate_surface(
+                Iunif, vlos_in, x_in, self.Ynest, self.v_valid,
+                self.prof, self.dv, self.prof_d, np.sqrt(Mstar),
+                Rc, pI, Ienv, offvsys, self.nq1, self.nq3,
+            )
         for l in range(self.nlayer - 1, 0, -1):
             Iunif[:, l - 1, self.nq1:self.nq3, self.nq1:self.nq3] \
                 = avefour(Iunif[:, l, :, :])
