@@ -77,6 +77,50 @@ def _accumulate_surface(cube, velocities, surface_x, grid_y, channels,
                     cube[channel, layer, y, x] += value
 
 
+@njit(cache=True)
+def _apply_bilinear_mapping(values, iy0, iy1, ix0, ix1, weights,
+                            outside, nans, output):
+    """Apply one spatial mapping to every channel without fastmath."""
+    for channel in range(values.shape[0]):
+        for pixel in range(len(iy0)):
+            if nans[pixel]:
+                output[channel, pixel] = np.nan
+            elif outside[pixel]:
+                output[channel, pixel] = 0.
+            else:
+                output[channel, pixel] = (
+                    values[channel, iy0[pixel], ix0[pixel]] * weights[0, pixel]
+                    + values[channel, iy0[pixel], ix1[pixel]] * weights[1, pixel]
+                    + values[channel, iy1[pixel], ix0[pixel]] * weights[2, pixel]
+                    + values[channel, iy1[pixel], ix1[pixel]] * weights[3, pixel]
+                )
+
+
+def _bilinear_mapping(yaxis, xaxis, query_y, query_x):
+    """Build indices/weights with RGI's inclusive bounds and zero fill."""
+    def axis_mapping(axis, query):
+        ascending = np.all(np.diff(axis) > 0)
+        descending = np.all(np.diff(axis) < 0)
+        if not (ascending or descending):
+            raise ValueError('Interpolation axes must be strictly monotonic.')
+        grid = axis if ascending else axis[::-1]
+        safe = np.where(np.isfinite(query), query, grid[0])
+        lower = np.searchsorted(grid, safe, side='right') - 1
+        lower = lower.clip(0, len(grid) - 2)
+        fraction = (safe - grid[lower]) / (grid[lower + 1] - grid[lower])
+        outside = (query < grid[0]) | (query > grid[-1])
+        if ascending:
+            return lower, lower + 1, fraction, outside
+        return len(grid) - 1 - lower, len(grid) - 2 - lower, fraction, outside
+
+    qy, qx = query_y.ravel(), query_x.ravel()
+    iy0, iy1, fy, outside_y = axis_mapping(yaxis, qy)
+    ix0, ix1, fx, outside_x = axis_mapping(xaxis, qx)
+    weights = np.array([(1-fy)*(1-fx), (1-fy)*fx, fy*(1-fx), fy*fx])
+    return (iy0, iy1, ix0, ix1, weights, outside_y | outside_x,
+            np.isnan(qy) | np.isnan(qx))
+
+
 def avefour(a: np.ndarray) -> np.ndarray:
     """Average adjacent 2-by-2 spatial pixels in a cube.
 
@@ -977,6 +1021,7 @@ class ChannelFit(ReadFits):
         """
         if cubefits is None:
             raise ValueError('cubefits must be supplied.')
+        self._rgi_cache = None
         self.read_cubefits(cubefits, center, dist, vsys,
                            -rmax, rmax, -rmax, rmax, None, None,
                            xskip, yskip, rms)
@@ -1301,14 +1346,35 @@ class ChannelFit(ReadFits):
         Returns:
             numpy.ndarray: Cube on the observational spatial grid, with zero
             intensity outside the input grid.
+
+        Neighbor indices and bilinear weights are shared across channels.
+        A single cached mapping is reused until offsets or grid values change;
+        channel intensities may change without rebuilding the mapping.
         """
-        Iout = [None] * len(I_in)
-        for i, c in enumerate(I_in):
-            interp = RGI((self.yneed, self.xneed), c, method='linear',
-                         bounds_error=False, fill_value=0)
-            Iout[i] = interp((self.Y - yoff, self.X - xoff))
-        Iout = np.array(Iout)
-        return Iout
+        # Retain RGI's behavior on degenerate axes, which normal model grids
+        # do not use. The compiled bilinear path needs two points per axis.
+        if len(self.yneed) < 2 or len(self.xneed) < 2:
+            return np.array([
+                RGI((self.yneed, self.xneed), c, method='linear',
+                    bounds_error=False, fill_value=0)((self.Y-yoff, self.X-xoff))
+                for c in I_in
+            ])
+        values = np.asarray(I_in, dtype=np.result_type(I_in.dtype, np.float64))
+        if values.ndim != 3 or values.shape[1:] != (len(self.yneed), len(self.xneed)):
+            raise ValueError('Cube spatial dimensions must match interpolation axes.')
+        grids = (self.yneed, self.xneed, self.Y, self.X)
+        cache = getattr(self, '_rgi_cache', None)
+        if (cache is None or cache[0] != (xoff, yoff)
+                or any(not np.array_equal(a, b, equal_nan=True)
+                       for a, b in zip(grids, cache[1]))):
+            mapping = _bilinear_mapping(self.yneed, self.xneed,
+                                        self.Y-yoff, self.X-xoff)
+            # Copies detect both replacement and in-place changes to grids.
+            cache = ((xoff, yoff), tuple(a.copy() for a in grids), mapping)
+            self._rgi_cache = cache
+        output = np.empty((len(values), self.Y.size), dtype=values.dtype)
+        _apply_bilinear_mapping(values, *cache[2], output)
+        return output.reshape((len(values), *self.Y.shape))
 
     def get_scale(self, Iout: np.ndarray) -> float:
         """Calculate the least-squares intensity scale against the observed cube.
