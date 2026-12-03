@@ -45,6 +45,9 @@ def _accumulate_surface(cube, velocities, surface_x, grid_y, channels,
     """
     last = len(profile) - 1
     largest = np.finfo(np.float64).max
+    # Integer exponents use a different Numba power implementation that can
+    # raise at radius=0. Floating powers retain NumPy's IEEE inf/NaN behavior.
+    power = float(intensity_power)
     for layer in range(surface_x.shape[0]):
         for y in range(surface_x.shape[1]):
             for x in range(surface_x.shape[2]):
@@ -53,7 +56,7 @@ def _accumulate_surface(cube, velocities, surface_x, grid_y, channels,
                     continue
                 radius = np.hypot(surface_x[layer, y, x], grid_y[layer, y, x])
                 velocity = velocities[layer, y, x] * sqrt_mass
-                radial_weight = radius ** (-intensity_power) if intensity_power != 0 else 1.0
+                radial_weight = radius ** (-power) if power != 0 else 1.0
                 for channel in range(len(channels)):
                     index = ((channels[channel] - velocity - velocity_offset)
                              / dv / profile_spacing + last // 2 + 0.5)
@@ -99,6 +102,8 @@ def _apply_bilinear_mapping(values, iy0, iy1, ix0, ix1, weights,
 def _bilinear_mapping(yaxis, xaxis, query_y, query_x):
     """Build indices/weights with RGI's inclusive bounds and zero fill."""
     def axis_mapping(axis, query):
+        # RGI converts axes and evaluation coordinates to double precision.
+        axis = np.asarray(axis, dtype=np.float64)
         ascending = np.all(np.diff(axis) > 0)
         descending = np.all(np.diff(axis) < 0)
         if not (ascending or descending):
@@ -113,7 +118,10 @@ def _bilinear_mapping(yaxis, xaxis, query_y, query_x):
             return lower, lower + 1, fraction, outside
         return len(grid) - 1 - lower, len(grid) - 2 - lower, fraction, outside
 
-    qy, qx = query_y.ravel(), query_x.ravel()
+    # Offsets have already been subtracted, preserving NumPy's original
+    # subtraction precision before matching RGI's coordinate conversion.
+    qy = np.asarray(query_y, dtype=np.float64).ravel()
+    qx = np.asarray(query_x, dtype=np.float64).ravel()
     iy0, iy1, fy, outside_y = axis_mapping(yaxis, qy)
     ix0, ix1, fx, outside_x = axis_mapping(xaxis, qx)
     weights = np.array([(1-fy)*(1-fx), (1-fy)*fx, fy*(1-fx), fy*fx])
@@ -1363,14 +1371,17 @@ class ChannelFit(ReadFits):
         if values.ndim != 3 or values.shape[1:] != (len(self.yneed), len(self.xneed)):
             raise ValueError('Cube spatial dimensions must match interpolation axes.')
         grids = (self.yneed, self.xneed, self.Y, self.X)
+        # Scalar type affects NumPy promotion during offset subtraction;
+        # compare types before values to avoid mixed-dtype equality rounding.
+        offsets = (type(xoff), xoff, type(yoff), yoff)
         cache = getattr(self, '_rgi_cache', None)
-        if (cache is None or cache[0] != (xoff, yoff)
-                or any(not np.array_equal(a, b, equal_nan=True)
+        if (cache is None or cache[0] != offsets
+                or any(a.dtype != b.dtype or not np.array_equal(a, b, equal_nan=True)
                        for a, b in zip(grids, cache[1]))):
             mapping = _bilinear_mapping(self.yneed, self.xneed,
                                         self.Y-yoff, self.X-xoff)
             # Copies detect both replacement and in-place changes to grids.
-            cache = ((xoff, yoff), tuple(a.copy() for a in grids), mapping)
+            cache = (offsets, tuple(a.copy() for a in grids), mapping)
             self._rgi_cache = cache
         output = np.empty((len(values), self.Y.size), dtype=values.dtype)
         _apply_bilinear_mapping(values, *cache[2], output)
