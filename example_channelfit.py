@@ -25,7 +25,7 @@ chan.fitting(Mstar_range=[0.1, 1.0],  # Msun; stellar mass
              Rc_range=[30, 300],  # au; disk radius
              pI_range=[0, 3],  # radial power-law index for the model intensity
              h1_range=[0, 0.5],  # scale height (H) / axial radius (R)
-             h2_range=[0, 0.5],  # scale height (H) / axial radius (R)
+             h2_range=[0, 1.0],  # scale height (H) / axial radius (R)
              fixed_params={'cs': 0.4,  # km/s; line width
                            'Rin': 0,  # au; innermost radius
                            'Ienv': 0,  # intensity scaling for the >Rc region, relative to the inner region.
