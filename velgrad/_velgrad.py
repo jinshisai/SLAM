@@ -16,6 +16,7 @@ from typing import Literal
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
+from matplotlib.ticker import NullFormatter
 from astropy import constants, units
 from scipy.optimize import curve_fit
 
@@ -893,6 +894,9 @@ class VelGrad(ReadFits):
             return [f'{t:.{d}f}' for t, d in zip(ticks, -digits)]
         ax.set_xticklabels(nice_labels(xticks))
         ax.set_yticklabels(nice_labels(yticks))
+        # Only label the tick positions explicitly selected above.
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        ax.yaxis.set_minor_formatter(NullFormatter())
         ax.set_xlim(xmin * 0.99, xmax * 1.01)  # au
         ax.set_ylim(vmin * 0.99, vmax * 1.01)  # km/s
         ax.set_aspect('equal', adjustable='box')
